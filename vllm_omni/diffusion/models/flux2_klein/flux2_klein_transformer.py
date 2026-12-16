@@ -989,6 +989,35 @@ class Flux2Transformer2DModel(nn.Module):
     def dtype(self) -> torch.dtype:
         return next(self.parameters()).dtype
 
+    def rotary_emb(
+        self,
+        txt_ids: torch.Tensor,
+        img_ids: torch.Tensor,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The joint RoPE ``(cos, sin)`` tables of the text and image tokens, text first.
+
+        The tables depend only on the position ids, which are fixed for a request,
+        so a caller can compute them once and pass them to every step's ``forward``
+        as ``image_rotary_emb``. ``dtype`` casts them once; every attention casts
+        the tables to its query dtype on each use, so passing that dtype (the
+        model's) leaves the values the attention reads unchanged.
+
+        Under sequence parallelism the image tables are sharded by the hook on
+        ``rope_prepare``, which also tracks the forward it runs in: there the
+        tables are left to ``forward``.
+        """
+        if img_ids.ndim == 3:
+            img_ids = img_ids[0]
+        if txt_ids.ndim == 3:
+            txt_ids = txt_ids[0]
+        txt_freqs_cos, txt_freqs_sin, img_freqs_cos, img_freqs_sin = self.rope_prepare(img_ids, txt_ids)
+        freqs_cos = torch.cat([txt_freqs_cos, img_freqs_cos], dim=0)
+        freqs_sin = torch.cat([txt_freqs_sin, img_freqs_sin], dim=0)
+        if dtype is not None:
+            freqs_cos, freqs_sin = freqs_cos.to(dtype), freqs_sin.to(dtype)
+        return freqs_cos, freqs_sin
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -999,7 +1028,13 @@ class Flux2Transformer2DModel(nn.Module):
         guidance: torch.Tensor | None = None,
         joint_attention_kwargs: dict[str, Any] | None = None,
         return_dict: bool = True,
+        image_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | Transformer2DModelOutput:
+        """
+        ``image_rotary_emb`` is the ``(cos, sin)`` pair ``rotary_emb(txt_ids, img_ids)``
+        returns, from a caller that computes it once per request; without it the
+        tables are computed from ``txt_ids`` and ``img_ids`` here, on every call.
+        """
         joint_attention_kwargs = joint_attention_kwargs or {}
 
         num_txt_tokens = encoder_hidden_states.shape[1]
@@ -1026,12 +1061,9 @@ class Flux2Transformer2DModel(nn.Module):
         hidden_states = self.x_embedder(hidden_states)
         encoder_hidden_states = self.context_embedder(encoder_hidden_states)
 
-        txt_freqs_cos, txt_freqs_sin, img_freqs_cos, img_freqs_sin = self.rope_prepare(img_ids, txt_ids)
-
-        concat_rotary_emb = (
-            torch.cat([txt_freqs_cos, img_freqs_cos], dim=0),
-            torch.cat([txt_freqs_sin, img_freqs_sin], dim=0),
-        )
+        concat_rotary_emb = image_rotary_emb
+        if concat_rotary_emb is None:
+            concat_rotary_emb = self.rotary_emb(txt_ids, img_ids)
 
         # Create separate masks for image and text portions for Ulysses SP joint attention
         hidden_states_mask = None
